@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>走行ペース・休憩時間シミュレーター</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState } = React;
+
+// --- Icons (inline SVG, lucide-style) -----------------------------------
+
+const Icon = ({ d, size = 16, ...props }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    {...props}
+  >
+    {d}
+  </svg>
+);
+
+const PlusIcon = (props) => (
+  <Icon {...props} d={<><path d="M5 12h14" /><path d="M12 5v14" /></>} />
+);
+const Trash2Icon = (props) => (
+  <Icon {...props} d={<>
+    <path d="M3 6h18" />
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    <path d="M10 11v6" />
+    <path d="M14 11v6" />
+  </>} />
+);
+const ClockIcon = (props) => (
+  <Icon {...props} d={<>
+    <circle cx="12" cy="12" r="10" />
+    <path d="M12 6v6l4 2" />
+  </>} />
+);
+const GaugeIcon = (props) => (
+  <Icon {...props} d={<>
+    <path d="M12 2a10 10 0 1 0 7.07 2.93" />
+    <path d="M12 2v4" />
+    <path d="M12 12l4-4" />
+  </>} />
+);
+const FootprintsIcon = (props) => (
+  <Icon {...props} d={<>
+    <path d="M4 16v-2.38C4 11.5 2.97 10.5 3 9c.03-1.5 1.5-2 2.5-2 1.5 0 2.5 1 2.5 2.5V16a2 2 0 1 1-4 0Z" />
+    <path d="M20 20v-2.38c0-2.12 1.03-3.12 1-4.62-.03-1.5-1.5-2-2.5-2-1.5 0-2.5 1-2.5 2.5V20a2 2 0 1 0 4 0Z" />
+    <path d="M16 17h4" />
+    <path d="M4 13h4" />
+  </>} />
+);
+const TimerIcon = (props) => (
+  <Icon {...props} d={<>
+    <line x1="10" x2="14" y1="2" y2="2" />
+    <line x1="12" x2="15" y1="14" y2="11" />
+    <circle cx="12" cy="14" r="8" />
+  </>} />
+);
+const SigmaIcon = (props) => (
+  <Icon {...props} d={<path d="M18 7V4H6l6 8-6 8h12v-3" />} />
+);
+const TargetIcon = (props) => (
+  <Icon {...props} d={<>
+    <circle cx="12" cy="12" r="10" />
+    <circle cx="12" cy="12" r="6" />
+    <circle cx="12" cy="12" r="2" />
+  </>} />
+);
+const TrendingDownIcon = (props) => (
+  <Icon {...props} d={<>
+    <polyline points="22 17 13.5 8.5 8.5 13.5 2 7" />
+    <polyline points="16 17 22 17 22 11" />
+  </>} />
+);
+
+// --- Helpers -----------------------------------------------------------
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// Parse "50, 3, 5, 80" / "1時間20分" style entries -> total minutes (float)
+function parseRestInput(raw) {
+  if (!raw || !raw.trim()) return 0;
+  const parts = raw.split(/[,、]/).map((s) => s.trim()).filter(Boolean);
+  let totalMinutes = 0;
+  for (const part of parts) {
+    // 1時間20分 / 1h20m / 1:20 style
+    const hm = part.match(/(\d+)\s*(?:時間|h|ｈ)\s*(\d+)?\s*(?:分|m|ｍ)?/);
+    if (hm) {
+      totalMinutes += parseInt(hm[1], 10) * 60 + (hm[2] ? parseInt(hm[2], 10) : 0);
+      continue;
+    }
+    const minOnly = part.match(/^(\d+(\.\d+)?)\s*(?:分|m|ｍ)?$/);
+    if (minOnly) {
+      totalMinutes += parseFloat(minOnly[1]);
+      continue;
+    }
+    const num = parseFloat(part);
+    if (!isNaN(num)) totalMinutes += num;
+  }
+  return totalMinutes;
+}
+
+// Format total seconds -> "Hh Mm Ss" style for elapsed/net time
+function formatHMS(totalSeconds) {
+  const sign = totalSeconds < 0 ? "-" : "";
+  const s = Math.abs(Math.round(totalSeconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${sign}${h}時間${pad2(m)}分${pad2(sec)}秒`;
+  return `${sign}${m}分${pad2(sec)}秒`;
+}
+
+// Format pace (seconds per km) -> "M分SS秒/km"
+function formatPace(secondsPerKm) {
+  if (!isFinite(secondsPerKm) || secondsPerKm <= 0) return "--:--";
+  const s = Math.round(secondsPerKm);
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  return `${m}分${pad2(sec)}秒/km`;
+}
+
+// Convert h/m/s strings to total seconds since 00:00:00
+function timeToSeconds(h, m, s) {
+  const H = parseInt(h, 10) || 0;
+  const M = parseInt(m, 10) || 0;
+  const S = parseInt(s, 10) || 0;
+  return H * 3600 + M * 60 + S;
+}
+
+// Compute elapsed seconds handling day rollover
+function computeElapsedSeconds(startSec, goalSec) {
+  let elapsed = goalSec - startSec;
+  if (elapsed < 0) elapsed += 24 * 3600; // crossed midnight
+  return elapsed;
+}
+
+function calcResult({ name, distance, startH, startM, startS, goalH, goalM, goalS, restRaw }) {
+  const dist = parseFloat(distance);
+  const startSec = timeToSeconds(startH, startM, startS);
+  const goalSec = timeToSeconds(goalH, goalM, goalS);
+  const grossSec = computeElapsedSeconds(startSec, goalSec);
+  const restMinutes = parseRestInput(restRaw);
+  const restSec = restMinutes * 60;
+  const netSec = Math.max(grossSec - restSec, 0);
+
+  const validDist = dist > 0;
+  const netPace = validDist ? netSec / dist : NaN;
+  const grossPace = validDist ? grossSec / dist : NaN;
+
+  return {
+    id: Date.now() + Math.random(),
+    name: name || "無題のパターン",
+    distance: dist,
+    startLabel: `${pad2(startH || 0)}:${pad2(startM || 0)}:${pad2(startS || 0)}`,
+    goalLabel: `${pad2(goalH || 0)}:${pad2(goalM || 0)}:${pad2(goalS || 0)}`,
+    restRaw: restRaw || "0",
+    restMinutes,
+    grossSec,
+    netSec,
+    netPace,
+    grossPace,
+    validDist,
+  };
+}
+
+// --- Sub components ------------------------------------------------------
+
+function TimeInput({ label, h, m, s, onChange }) {
+  return (
+    <div>
+      <label className="block text-xs font-semibold text-emerald-700 mb-1">{label}</label>
+      <div className="flex items-center gap-1">
+        <input
+          type="number"
+          min="0"
+          max="23"
+          value={h}
+          onChange={(e) => onChange("h", e.target.value)}
+          className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+          placeholder="HH"
+        />
+        <span className="text-emerald-400 font-bold">:</span>
+        <input
+          type="number"
+          min="0"
+          max="59"
+          value={m}
+          onChange={(e) => onChange("m", e.target.value)}
+          className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+          placeholder="MM"
+        />
+        <span className="text-emerald-400 font-bold">:</span>
+        <input
+          type="number"
+          min="0"
+          max="59"
+          value={s}
+          onChange={(e) => onChange("s", e.target.value)}
+          className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+          placeholder="SS"
+        />
+      </div>
+    </div>
+  );
+}
+
+function StatPill({ icon: IconComp, label, value, sub, accent }) {
+  return (
+    <div className={`flex-1 min-w-[140px] rounded-xl p-3 ${accent} flex flex-col gap-1`}>
+      <div className="flex items-center gap-1.5 text-xs font-semibold opacity-80">
+        <IconComp size={14} />
+        <span>{label}</span>
+      </div>
+      <div className="text-lg font-bold leading-tight">{value}</div>
+      {sub && <div className="text-[11px] opacity-70">{sub}</div>}
+    </div>
+  );
+}
+
+// --- Main App --------------------------------------------------------------
+
+function App() {
+  const [form, setForm] = useState({
+    name: "",
+    distance: "",
+    startH: "20",
+    startM: "15",
+    startS: "0",
+    goalH: "1",
+    goalM: "49",
+    goalS: "0",
+    restRaw: "",
+  });
+
+  const [patterns, setPatterns] = useState([]);
+  const [showTotal, setShowTotal] = useState(false);
+
+  // Goal-pace calculator state
+  const [goalCalc, setGoalCalc] = useState({
+    distance: "",
+    targetH: "10",
+    targetM: "0",
+    targetS: "0",
+    restRaw: "",
+  });
+
+  // Pace slowdown simulator state
+  const [slowdown, setSlowdown] = useState({
+    baseDistance: "",
+    basePaceM: "6",
+    basePaceS: "0",
+    segmentKm: "10",
+    increaseS: "10",
+    segments: "5",
+  });
+
+  const result = calcResult(form);
+
+  // --- Total across saved patterns ---
+  const total = patterns.reduce(
+    (acc, p) => {
+      acc.distance += p.validDist ? p.distance : 0;
+      acc.grossSec += p.grossSec;
+      acc.netSec += p.netSec;
+      acc.restSec += p.restMinutes * 60;
+      return acc;
+    },
+    { distance: 0, grossSec: 0, netSec: 0, restSec: 0 }
+  );
+  const totalNetPace = total.distance > 0 ? total.netSec / total.distance : NaN;
+  const totalGrossPace = total.distance > 0 ? total.grossSec / total.distance : NaN;
+
+  // --- Goal-pace calculation (reverse calculation) ---
+  const goalDist = parseFloat(goalCalc.distance);
+  const goalTargetSec = timeToSeconds(goalCalc.targetH, goalCalc.targetM, goalCalc.targetS);
+  const goalRestMinutes = parseRestInput(goalCalc.restRaw);
+  const goalRestSec = goalRestMinutes * 60;
+  const goalNetSec = Math.max(goalTargetSec - goalRestSec, 0);
+  const goalValid = goalDist > 0 && goalTargetSec > 0;
+  const requiredNetPace = goalValid ? goalNetSec / goalDist : NaN;
+  const requiredGrossPace = goalValid ? goalTargetSec / goalDist : NaN;
+
+  // --- Pace slowdown simulator ---
+  const sdBaseDist = parseFloat(slowdown.baseDistance);
+  const sdSegmentKm = parseFloat(slowdown.segmentKm);
+  const sdIncreaseS = parseFloat(slowdown.increaseS);
+  const sdSegmentsCount = parseInt(slowdown.segments, 10);
+  const sdBasePaceSec = (parseInt(slowdown.basePaceM, 10) || 0) * 60 + (parseInt(slowdown.basePaceS, 10) || 0);
+
+  const slowdownValid =
+    sdBaseDist > 0 &&
+    sdSegmentKm > 0 &&
+    !isNaN(sdIncreaseS) &&
+    sdSegmentsCount > 0 &&
+    sdBasePaceSec > 0;
+
+  let slowdownRows = [];
+  let slowdownTotalSec = 0;
+  let slowdownTotalDist = 0;
+  if (slowdownValid) {
+    let remainingDist = sdBaseDist;
+    for (let i = 0; i < sdSegmentsCount && remainingDist > 0; i++) {
+      const segDist = Math.min(sdSegmentKm, remainingDist);
+      const segPace = sdBasePaceSec + sdIncreaseS * i;
+      const segTime = segPace * segDist;
+      slowdownTotalSec += segTime;
+      slowdownTotalDist += segDist;
+      slowdownRows.push({
+        index: i + 1,
+        distFrom: sdBaseDist - remainingDist,
+        distTo: sdBaseDist - remainingDist + segDist,
+        segDist,
+        pace: segPace,
+        time: segTime,
+      });
+      remainingDist -= segDist;
+    }
+    // Any remaining distance beyond segments*segmentKm uses the last pace
+    if (remainingDist > 0 && slowdownRows.length > 0) {
+      const lastPace = slowdownRows[slowdownRows.length - 1].pace;
+      const segTime = lastPace * remainingDist;
+      slowdownTotalSec += segTime;
+      slowdownTotalDist += remainingDist;
+      slowdownRows.push({
+        index: slowdownRows.length + 1,
+        distFrom: sdBaseDist - remainingDist,
+        distTo: sdBaseDist,
+        segDist: remainingDist,
+        pace: lastPace,
+        time: segTime,
+      });
+      remainingDist = 0;
+    }
+  }
+  const slowdownAvgPace = slowdownTotalDist > 0 ? slowdownTotalSec / slowdownTotalDist : NaN;
+
+  const updateField = (key, value) => setForm((f) => ({ ...f, [key]: value }));
+
+  const updateTime = (prefix) => (part, value) => {
+    const key = `${prefix}${part.toUpperCase()}`;
+    updateField(key, value.replace(/[^0-9]/g, ""));
+  };
+
+  const updateGoalField = (key, value) => setGoalCalc((f) => ({ ...f, [key]: value }));
+  const updateGoalTime = (part, value) => {
+    const key = `target${part.toUpperCase()}`;
+    updateGoalField(key, value.replace(/[^0-9]/g, ""));
+  };
+
+  const updateSlowdown = (key, value) => setSlowdown((f) => ({ ...f, [key]: value }));
+
+  const savePattern = () => {
+    setPatterns((prev) => [...prev, result]);
+  };
+
+  const removePattern = (id) => {
+    setPatterns((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-emerald-50 via-teal-50 to-cyan-50 text-slate-800">
+      {/* Header */}
+      <header className="bg-emerald-600 text-white shadow-md">
+        <div className="max-w-4xl mx-auto px-4 py-5 flex items-center gap-3">
+          <div className="bg-white/15 rounded-full p-2">
+            <FootprintsIcon size={28} />
+          </div>
+          <div>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight">走行ペース・休憩時間シミュレーター</h1>
+            <p className="text-emerald-100 text-xs sm:text-sm mt-0.5">
+              ウルトラマラソンのネット／グロスペースを正確に計算
+            </p>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-4xl mx-auto px-4 py-6 space-y-6">
+        {/* Input card */}
+        <section className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-4 sm:p-6">
+          <h2 className="text-base font-bold text-emerald-700 mb-4 flex items-center gap-2">
+            <ClockIcon size={18} />
+            区間情報を入力
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">区間名</label>
+              <input
+                type="text"
+                value={form.name}
+                onChange={(e) => updateField("name", e.target.value)}
+                placeholder="例: 0k〜30k、パターン①"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">距離 (km)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.1"
+                value={form.distance}
+                onChange={(e) => updateField("distance", e.target.value)}
+                placeholder="例: 30"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                休憩時間（合計／カンマ区切り）
+              </label>
+              <input
+                type="text"
+                value={form.restRaw}
+                onChange={(e) => updateField("restRaw", e.target.value)}
+                placeholder="例: 50, 3, 5, 80 または 1時間20分"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <TimeInput
+              label="スタート時刻"
+              h={form.startH}
+              m={form.startM}
+              s={form.startS}
+              onChange={updateTime("start")}
+            />
+            <TimeInput
+              label="ゴール時刻（日付をまたぐ場合もそのまま入力可）"
+              h={form.goalH}
+              m={form.goalM}
+              s={form.goalS}
+              onChange={updateTime("goal")}
+            />
+          </div>
+
+          <p className="text-[11px] text-emerald-600/70 mt-3 leading-relaxed">
+            ※ ゴール時刻がスタート時刻より小さい場合は、自動的に翌日として24時間を加算して計算します（例: 20:15スタート → 1:49ゴール ＝ 経過5時間34分）。
+            休憩時間は「50, 3, 5, 80」のように分単位の数値をカンマ区切りで入力すると自動合計されます。「1時間20分」のような表記も認識します。
+          </p>
+        </section>
+
+        {/* Result card */}
+        <section className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-4 sm:p-6">
+          <h2 className="text-base font-bold text-emerald-700 mb-4 flex items-center gap-2">
+            <GaugeIcon size={18} />
+            計算結果
+          </h2>
+
+          <div className="flex flex-wrap gap-3">
+            <StatPill
+              icon={TimerIcon}
+              label="経過時間（グロス）"
+              value={formatHMS(result.grossSec)}
+              sub={`${result.startLabel} → ${result.goalLabel}`}
+              accent="bg-cyan-50 text-cyan-800"
+            />
+            <StatPill
+              icon={ClockIcon}
+              label="休憩時間合計"
+              value={`${result.restMinutes.toFixed(result.restMinutes % 1 === 0 ? 0 : 1)}分`}
+              sub={`= ${formatHMS(result.restMinutes * 60)}`}
+              accent="bg-amber-50 text-amber-800"
+            />
+            <StatPill
+              icon={FootprintsIcon}
+              label="純走行時間（ネット）"
+              value={formatHMS(result.netSec)}
+              sub="経過時間 − 休憩時間"
+              accent="bg-emerald-50 text-emerald-800"
+            />
+            <StatPill
+              icon={GaugeIcon}
+              label="ネットペース（走行ペース）"
+              value={formatPace(result.netPace)}
+              sub={result.validDist ? `${result.distance}km 換算` : "距離を入力してください"}
+              accent="bg-teal-100 text-teal-900"
+            />
+            <StatPill
+              icon={GaugeIcon}
+              label="グロスペース（休憩込み）"
+              value={formatPace(result.grossPace)}
+              sub={result.validDist ? `${result.distance}km 換算` : "距離を入力してください"}
+              accent="bg-slate-100 text-slate-700"
+            />
+          </div>
+
+          <button
+            onClick={savePattern}
+            disabled={!result.validDist}
+            className="mt-5 w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-sm shadow hover:bg-emerald-700 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <PlusIcon size={18} />
+            パターンとして保存
+          </button>
+        </section>
+
+        {/* Saved patterns */}
+        <section className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-4 sm:p-6">
+          <div className="flex items-center justify-between gap-2 mb-4 flex-wrap">
+            <h2 className="text-base font-bold text-emerald-700">保存したパターン比較</h2>
+            {patterns.length > 0 && (
+              <button
+                onClick={() => setShowTotal((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-bold shadow hover:bg-teal-700 active:scale-[0.98] transition"
+              >
+                <SigmaIcon size={14} />
+                {showTotal ? "合計を隠す" : "全体のトータルを計算"}
+              </button>
+            )}
+          </div>
+
+          {showTotal && patterns.length > 0 && (
+            <div className="mb-4 rounded-xl border border-teal-200 bg-teal-50 p-3 sm:p-4">
+              <div className="text-xs font-bold text-teal-700 mb-2">
+                全 {patterns.length} 区間の合計（合計距離 {total.distance.toFixed(2)}km）
+              </div>
+              <div className="flex flex-wrap gap-3">
+                <StatPill
+                  icon={TimerIcon}
+                  label="合計経過時間（グロス）"
+                  value={formatHMS(total.grossSec)}
+                  accent="bg-cyan-50 text-cyan-800"
+                />
+                <StatPill
+                  icon={ClockIcon}
+                  label="合計休憩時間"
+                  value={formatHMS(total.restSec)}
+                  accent="bg-amber-50 text-amber-800"
+                />
+                <StatPill
+                  icon={FootprintsIcon}
+                  label="合計純走行時間（ネット）"
+                  value={formatHMS(total.netSec)}
+                  accent="bg-emerald-50 text-emerald-800"
+                />
+                <StatPill
+                  icon={GaugeIcon}
+                  label="全体ネットペース"
+                  value={formatPace(totalNetPace)}
+                  sub={`${total.distance.toFixed(2)}km 換算`}
+                  accent="bg-teal-100 text-teal-900"
+                />
+                <StatPill
+                  icon={GaugeIcon}
+                  label="全体グロスペース"
+                  value={formatPace(totalGrossPace)}
+                  sub={`${total.distance.toFixed(2)}km 換算`}
+                  accent="bg-slate-100 text-slate-700"
+                />
+              </div>
+            </div>
+          )}
+
+          {patterns.length === 0 ? (
+            <p className="text-sm text-slate-400 text-center py-8">
+              まだ保存されたパターンはありません。上の「パターンとして保存」を押すと、ここに表示されます。
+            </p>
+          ) : (
+            <div className="overflow-x-auto -mx-1">
+              <div className="flex gap-3 px-1 pb-2 min-w-full sm:grid sm:grid-cols-2 lg:grid-cols-3">
+                {patterns.map((p) => (
+                  <div
+                    key={p.id}
+                    className="min-w-[230px] sm:min-w-0 rounded-xl border border-emerald-100 bg-emerald-50/40 p-3 flex flex-col gap-2 relative"
+                  >
+                    <button
+                      onClick={() => removePattern(p.id)}
+                      aria-label="このパターンを削除"
+                      className="absolute top-2 right-2 text-slate-400 hover:text-red-500 transition"
+                    >
+                      <Trash2Icon size={16} />
+                    </button>
+                    <div className="font-bold text-emerald-800 text-sm pr-6 truncate">{p.name}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {p.startLabel} → {p.goalLabel} ・ {p.distance}km
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-xs mt-1">
+                      <div className="text-slate-500">経過(グロス)</div>
+                      <div className="text-right font-semibold">{formatHMS(p.grossSec)}</div>
+                      <div className="text-slate-500">休憩合計</div>
+                      <div className="text-right font-semibold">{formatHMS(p.restMinutes * 60)}</div>
+                      <div className="text-slate-500">純走行(ネット)</div>
+                      <div className="text-right font-semibold">{formatHMS(p.netSec)}</div>
+                      <div className="text-emerald-700 font-bold">ネットペース</div>
+                      <div className="text-right font-bold text-emerald-700">{formatPace(p.netPace)}</div>
+                      <div className="text-slate-500">グロスペース</div>
+                      <div className="text-right font-semibold">{formatPace(p.grossPace)}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Goal pace reverse calculator */}
+        <section className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-4 sm:p-6">
+          <h2 className="text-base font-bold text-emerald-700 mb-4 flex items-center gap-2">
+            <TargetIcon size={18} />
+            目標ゴール時刻から必要ペースを逆算
+          </h2>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">距離 (km)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.1"
+                value={goalCalc.distance}
+                onChange={(e) => updateGoalField("distance", e.target.value)}
+                placeholder="例: 100"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                休憩時間（合計／カンマ区切り、任意）
+              </label>
+              <input
+                type="text"
+                value={goalCalc.restRaw}
+                onChange={(e) => updateGoalField("restRaw", e.target.value)}
+                placeholder="例: 30, 10, 15 または 1時間"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                目標タイム（合計時間：時:分:秒）
+              </label>
+              <div className="flex items-center gap-1 max-w-xs">
+                <input
+                  type="number"
+                  min="0"
+                  value={goalCalc.targetH}
+                  onChange={(e) => updateGoalTime("h", e.target.value)}
+                  className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+                  placeholder="HH"
+                />
+                <span className="text-emerald-400 font-bold">:</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="59"
+                  value={goalCalc.targetM}
+                  onChange={(e) => updateGoalTime("m", e.target.value)}
+                  className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+                  placeholder="MM"
+                />
+                <span className="text-emerald-400 font-bold">:</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="59"
+                  value={goalCalc.targetS}
+                  onChange={(e) => updateGoalTime("s", e.target.value)}
+                  className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+                  placeholder="SS"
+                />
+              </div>
+              <p className="text-[11px] text-emerald-600/70 mt-2">
+                例: 100km を 24時間でゴールしたい → 24:00:00 と入力。休憩時間を入れると、休憩を除いた純走行ペースも算出します。
+              </p>
+            </div>
+          </div>
+
+          {goalValid ? (
+            <div className="flex flex-wrap gap-3 mt-4">
+              <StatPill
+                icon={GaugeIcon}
+                label="必要ネットペース（走行ペース）"
+                value={formatPace(requiredNetPace)}
+                sub="休憩を除いた、走る区間で守るべきペース"
+                accent="bg-emerald-50 text-emerald-800"
+              />
+              <StatPill
+                icon={GaugeIcon}
+                label="必要グロスペース（休憩込み）"
+                value={formatPace(requiredGrossPace)}
+                sub="休憩も含めた、km毎の見かけ上のペース"
+                accent="bg-slate-100 text-slate-700"
+              />
+              <StatPill
+                icon={FootprintsIcon}
+                label="純走行時間（目標）"
+                value={formatHMS(goalNetSec)}
+                sub={`目標 ${formatHMS(goalTargetSec)} − 休憩 ${formatHMS(goalRestSec)}`}
+                accent="bg-amber-50 text-amber-800"
+              />
+            </div>
+          ) : (
+            <p className="text-sm text-slate-400 text-center py-6 mt-2">
+              距離と目標タイムを入力すると、必要なペースを表示します。
+            </p>
+          )}
+        </section>
+
+        {/* Pace slowdown simulator */}
+        <section className="bg-white rounded-2xl shadow-sm border border-emerald-100 p-4 sm:p-6">
+          <h2 className="text-base font-bold text-emerald-700 mb-4 flex items-center gap-2">
+            <TrendingDownIcon size={18} />
+            ペースを少しずつ落とすシミュレーション
+          </h2>
+          <p className="text-[11px] text-emerald-600/70 mb-3 leading-relaxed">
+            終盤に向けてペースを少しずつ落とす（または上げる）想定で、区間ごとの目標ペースと合計タイムを確認できます。
+            「ペース変化」を負の値にすると、逆にペースを上げていく設定にもできます。
+          </p>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">総距離 (km)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.1"
+                value={slowdown.baseDistance}
+                onChange={(e) => updateSlowdown("baseDistance", e.target.value)}
+                placeholder="例: 100"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">区間の長さ (km)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.1"
+                value={slowdown.segmentKm}
+                onChange={(e) => updateSlowdown("segmentKm", e.target.value)}
+                placeholder="例: 10"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">区間数</label>
+              <input
+                type="number"
+                min="1"
+                step="1"
+                value={slowdown.segments}
+                onChange={(e) => updateSlowdown("segments", e.target.value)}
+                placeholder="例: 5"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+
+            <div className="col-span-2 sm:col-span-1">
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">基準ペース（分:秒/km）</label>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min="0"
+                  value={slowdown.basePaceM}
+                  onChange={(e) => updateSlowdown("basePaceM", e.target.value.replace(/[^0-9]/g, ""))}
+                  className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+                  placeholder="分"
+                />
+                <span className="text-emerald-400 font-bold">:</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="59"
+                  value={slowdown.basePaceS}
+                  onChange={(e) => updateSlowdown("basePaceS", e.target.value.replace(/[^0-9]/g, ""))}
+                  className="w-full min-w-0 text-center px-1 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+                  placeholder="秒"
+                />
+              </div>
+            </div>
+
+            <div className="col-span-2 sm:col-span-1">
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                1区間ごとのペース変化（秒/km）
+              </label>
+              <input
+                type="number"
+                step="1"
+                value={slowdown.increaseS}
+                onChange={(e) => updateSlowdown("increaseS", e.target.value)}
+                placeholder="例: 10（10秒/km ずつ遅く）"
+                className="w-full px-3 py-2 rounded-lg border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm"
+              />
+            </div>
+          </div>
+
+          {slowdownValid ? (
+            <div className="mt-4 space-y-3">
+              <div className="overflow-x-auto -mx-1">
+                <table className="w-full text-xs border-collapse min-w-[420px]">
+                  <thead>
+                    <tr className="text-emerald-700 text-left">
+                      <th className="py-1.5 px-2 font-semibold">区間</th>
+                      <th className="py-1.5 px-2 font-semibold">距離</th>
+                      <th className="py-1.5 px-2 font-semibold">ペース</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">区間タイム</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {slowdownRows.map((row) => (
+                      <tr key={row.index} className="border-t border-emerald-100">
+                        <td className="py-1.5 px-2 font-semibold text-emerald-800">第{row.index}区間</td>
+                        <td className="py-1.5 px-2 text-slate-600">
+                          {row.distFrom.toFixed(1)}〜{row.distTo.toFixed(1)}km
+                          <span className="text-slate-400"> ({row.segDist.toFixed(1)}km)</span>
+                        </td>
+                        <td className="py-1.5 px-2 font-semibold">{formatPace(row.pace)}</td>
+                        <td className="py-1.5 px-2 text-right font-semibold">{formatHMS(row.time)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap gap-3">
+                <StatPill
+                  icon={TimerIcon}
+                  label="合計タイム（このシミュレーション）"
+                  value={formatHMS(slowdownTotalSec)}
+                  sub={`合計距離 ${slowdownTotalDist.toFixed(1)}km`}
+                  accent="bg-cyan-50 text-cyan-800"
+                />
+                <StatPill
+                  icon={GaugeIcon}
+                  label="平均ペース"
+                  value={formatPace(slowdownAvgPace)}
+                  sub="全区間を通した平均"
+                  accent="bg-teal-100 text-teal-900"
+                />
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm text-slate-400 text-center py-6 mt-2">
+              総距離・区間の長さ・区間数・基準ペースを入力すると、区間別のペースとタイムを表示します。
+            </p>
+          )}
+        </section>
+
+        <footer className="text-center text-[11px] text-slate-400 pb-4">
+          すべての計算は秒単位まで正確に行われます。良いレースを！🏃
+        </footer>
+      </main>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
